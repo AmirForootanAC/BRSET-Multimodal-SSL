@@ -16,6 +16,7 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from tqdm import tqdm
 import numpy as np
+import pandas as pd
 
 from dataset import BRSETMultimodalDataset
 from models.fusion import BRSETClassifier
@@ -34,20 +35,71 @@ def load_config(config_path="config_dr3_v2_1.yaml"):
 
 def clean_path(path_str):
     path_str = str(path_str)
-    if os.path.isabs(path_str):
+    if os.path.isabs(path_str) and os.path.exists(path_str):
         return path_str
     while "../" in path_str:
         path_str = path_str.replace("../", "")
     return path_str.strip("/")
 
 
+def resolve_path(raw_path, fallback_rel):
+    cleaned = clean_path(raw_path)
+    candidate = cleaned if os.path.isabs(cleaned) else os.path.join(PROJECT_ROOT, cleaned)
+    if os.path.exists(candidate):
+        return candidate
+    return os.path.join(PROJECT_ROOT, fallback_rel)
+
+
+def get_patient_level_indices(csv_path, val_ratio=0.1, test_ratio=0.1, random_state=42):
+    """بارگذاری ستون split از فایل مرجع یا تولید دقیقاً همان تقسیم‌بندی (13014/1645/1607)"""
+    df = pd.read_csv(csv_path)
+    if "split" in df.columns:
+        print(f"✅ Loaded pre-computed 'split' column from: {os.path.basename(csv_path)}")
+        train_idx = df[df["split"] == "train"].index.values
+        val_idx = df[df["split"] == "val"].index.values
+        test_idx = df[df["split"] == "test"].index.values
+        return train_idx, val_idx, test_idx
+
+    print("⚙️ 'split' column not found; computing identical Patient-Level Split on the fly...")
+    if "patient_id" not in df.columns:
+        raise ValueError("Column 'patient_id' not found in CSV!")
+
+    if "diabetic_retinopathy" in df.columns:
+        label_col = "diabetic_retinopathy"
+    elif "DR_ICDR" in df.columns:
+        label_col = "DR_ICDR"
+    else:
+        label_col = df.columns[-1]
+
+    patient_df = df.groupby("patient_id")[label_col].first().reset_index()
+    patients = patient_df["patient_id"].values
+    patient_labels = patient_df[label_col].values
+
+    train_patients, temp_patients, _, temp_labels = train_test_split(
+        patients, patient_labels,
+        test_size=(val_ratio + test_ratio),
+        random_state=random_state,
+        stratify=patient_labels
+    )
+    rel_test = test_ratio / (val_ratio + test_ratio)
+    val_patients, test_patients = train_test_split(
+        temp_patients,
+        test_size=rel_test,
+        random_state=random_state,
+        stratify=temp_labels
+    )
+
+    train_idx = df[df["patient_id"].isin(train_patients)].index.values
+    val_idx = df[df["patient_id"].isin(val_patients)].index.values
+    test_idx = df[df["patient_id"].isin(test_patients)].index.values
+    return train_idx, val_idx, test_idx
+
+
 class ModelEMA:
-    def __init__(self, model, decay=0.992):
+    def __init__(self, model, decay=0.995):
         self.ema_model = copy.deepcopy(model)
         self.ema_model.eval()
         self.decay = decay
-        for p in self.ema_model.parameters():
-            p.requires_grad_(False)
 
     @torch.no_grad()
     def update(self, model):
@@ -61,12 +113,7 @@ class ModelEMA:
 
 
 class CalibratedFocalWeightedLoss(nn.Module):
-    """
-    Combines Calibrated Class Weighting with a mild Focal modulation (gamma=1.25)
-    so hard border-line cases (NPDR vs Normal) receive stronger gradients without
-    distorting global probability calibration (preserving ~0.97 AUROC).
-    """
-    def __init__(self, class_weights, gamma=1.25, smoothing=0.03, logit_reg=0.003):
+    def __init__(self, class_weights, gamma=0.0, smoothing=0.0, logit_reg=0.0):
         super().__init__()
         self.register_buffer("class_weights", class_weights)
         self.gamma = gamma
@@ -76,18 +123,23 @@ class CalibratedFocalWeightedLoss(nn.Module):
     def forward(self, logits, targets):
         logits_fp32 = logits.float()
         log_probs = F.log_softmax(logits_fp32, dim=-1)
-        probs = torch.exp(log_probs)
 
-        pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1)
-        focal_factor = (1.0 - pt).pow(self.gamma)
+        if self.gamma > 0.0:
+            probs = torch.exp(log_probs)
+            pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1)
+            focal_factor = (1.0 - pt).pow(self.gamma)
+            per_sample_nll = F.nll_loss(log_probs, targets, weight=self.class_weights, reduction='none')
+            nll_loss = (focal_factor * per_sample_nll).mean()
+        else:
+            nll_loss = F.nll_loss(log_probs, targets, weight=self.class_weights, reduction='mean')
 
-        per_sample_nll = F.nll_loss(log_probs, targets, weight=self.class_weights, reduction='none')
-        focal_nll = (focal_factor * per_sample_nll).mean()
-
-        smooth_loss = -log_probs.mean(dim=-1).mean()
-        logit_penalty = (logits_fp32.pow(2).mean()) * self.logit_reg
-
-        return (1.0 - self.smoothing) * focal_nll + self.smoothing * smooth_loss + logit_penalty
+        loss = nll_loss
+        if self.smoothing > 0.0:
+            smooth_loss = -log_probs.mean(dim=-1).mean()
+            loss = (1.0 - self.smoothing) * loss + self.smoothing * smooth_loss
+        if self.logit_reg > 0.0:
+            loss = loss + (logits_fp32.pow(2).mean()) * self.logit_reg
+        return loss
 
 
 def set_backbone_trainable(model, trainable=True):
@@ -97,15 +149,11 @@ def set_backbone_trainable(model, trainable=True):
 
 
 def optimize_class_thresholds(y_true, y_prob):
-    """
-    Finds optimal probability multipliers [1.0, m_npdr, m_pdr] on the Validation set
-    to maximize Macro-F1 without changing raw probabilities (so AUROC is 100% untouched).
-    """
     best_f1 = f1_score(y_true, np.argmax(y_prob, axis=1), average='macro')
     best_mult = np.array([1.0, 1.0, 1.0], dtype=np.float32)
 
-    for m1 in np.linspace(0.85, 2.40, 32):
-        for m2 in np.linspace(0.85, 2.00, 24):
+    for m1 in np.linspace(0.70, 1.80, 23):
+        for m2 in np.linspace(0.70, 1.80, 23):
             mult = np.array([1.0, m1, m2], dtype=np.float32)
             adj_pred = np.argmax(y_prob * mult, axis=1)
             score = f1_score(y_true, adj_pred, average='macro')
@@ -152,7 +200,7 @@ def evaluate_model(eval_model, loader, criterion, device, use_amp, desc="Evaluat
         y_pred = np.argmax(y_prob, axis=1)
 
     acc = accuracy_score(y_true, y_pred)
-    macro_f1 = f1_score(y_true, y_pred, average='macro')
+    macro_f1 = f1_score(y_true, y_pred, average='macro', zero_division=0)
     auroc = roc_auc_score(y_true, y_prob, multi_class='ovr', average='macro')
     per_class_f1 = f1_score(y_true, y_pred, average=None, zero_division=0)
 
@@ -170,24 +218,29 @@ def main():
     batch_size = int(config['finetuning']['batch_size'])
     grad_accum_steps = int(config['finetuning'].get('grad_accum_steps', 2))
     num_workers = int(config['finetuning'].get('num_workers', 4))
-    modality_dropout_p = float(config['fusion'].get('modality_dropout_p', 0.20))
-    warmup_freeze_epochs = int(config['finetuning'].get('warmup_freeze_epochs', 2))
-    weight_power = float(config['finetuning'].get('class_weight_power', 0.55))
+    modality_dropout_p = float(config['fusion'].get('modality_dropout_p', 0.05))
+    warmup_freeze_epochs = int(config['finetuning'].get('warmup_freeze_epochs', 0))
+    weight_power = float(config['finetuning'].get('class_weight_power', 0.75))
     fusion_type = str(config['fusion'].get('fusion_type', 'cross_attention'))
 
-    print(f"🚀 Starting 3-Class Pure Multimodal SSL Fine-tuning V2.1 (Fusion: {fusion_type}) on {device}")
-    print(f"📊 Label Efficiency Mode: Using {label_percent}% of training data | Warmup Freeze Epochs: {warmup_freeze_epochs}")
+    backbone_lr = float(config['finetuning'].get('backbone_lr', 1e-4))
+    head_lr = float(config['finetuning'].get('learning_rate', 2e-4))
+    num_epochs = int(config['finetuning'].get('epochs', 40))
 
-    csv_path = os.path.join(PROJECT_ROOT, clean_path(config['dataset']['csv_path']))
-    img_dir = os.path.join(PROJECT_ROOT, clean_path(config['dataset']['img_dir']))
-    vision_weights = os.path.join(PROJECT_ROOT, clean_path(config['model']['vision_weights']))
+    print(f"🚀 Starting Final Unleashed Multimodal SSL V2.1 ({fusion_type}) on {device}")
+    print(f"⚡ Patient-Level Isolation Active | Image Size: {img_size}x{img_size} | Backbone LR: {backbone_lr:.1e}")
+
+    csv_path = resolve_path(config['dataset']['csv_path'], "data/raw/labels_brset_patient_split.csv")
+    if not os.path.exists(csv_path):
+        csv_path = resolve_path("data/raw/labels_brset.csv", "data/raw/labels_brset.csv")
+
+    img_dir = resolve_path(config['dataset']['img_dir'], "data/raw/fundus_photos/")
+    vision_weights = resolve_path(config['model']['vision_weights'], "data/weights/flair_resnet.pth")
 
     train_transform = transforms.Compose([
         transforms.Resize((img_size, img_size)),
         transforms.RandomHorizontalFlip(p=0.5),
-        transforms.RandomVerticalFlip(p=0.5),
-        transforms.RandomRotation(degrees=15),
-        transforms.ColorJitter(brightness=0.1, contrast=0.1),
+        transforms.RandomRotation(degrees=10),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
     ])
@@ -202,21 +255,11 @@ def main():
         csv_file=csv_path, img_dir=img_dir, transform=val_test_transform, task_type="dr_3class", is_train=False
     )
     all_labels = base_ds.labels
-    indices = np.arange(len(base_ds))
-
-    train_idx, temp_idx, _, temp_labels = train_test_split(
-        indices, all_labels, test_size=0.2, random_state=42, stratify=all_labels
-    )
-    val_idx, test_idx = train_test_split(
-        temp_idx, test_size=0.5, random_state=42, stratify=temp_labels
-    )
+    train_idx, val_idx, test_idx = get_patient_level_indices(csv_path, val_ratio=0.1, test_ratio=0.1, random_state=42)
 
     if label_fraction < 1.0:
         active_train_idx, _ = train_test_split(
-            train_idx,
-            train_size=label_fraction,
-            random_state=42,
-            stratify=all_labels[train_idx]
+            train_idx, train_size=label_fraction, random_state=42, stratify=all_labels[train_idx]
         )
     else:
         active_train_idx = train_idx
@@ -248,8 +291,8 @@ def main():
     smoothed_weights = np.power(raw_weights, weight_power)
     class_weights = torch.tensor(smoothed_weights, dtype=torch.float32).to(device)
 
-    print(f"📊 Dataset split: {len(active_train_idx)} Train | {len(val_idx)} Val | {len(test_idx)} Test")
-    print(f"⚖️ Class Counts: {class_counts.tolist()} | Calibrated Weights (p={weight_power}): {[round(w, 3) for w in class_weights.tolist()]}")
+    print(f"📊 Split: {len(active_train_idx)} Train | {len(val_idx)} Val | {len(test_idx)} Test")
+    print(f"⚖️ Class Counts: {class_counts.tolist()} | Tempered Weights (p={weight_power}): {[round(w, 3) for w in class_weights.tolist()]}")
 
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers,
@@ -266,9 +309,8 @@ def main():
 
     model = BRSETClassifier(config, task_name="dr_3class", vision_weights_path=vision_weights).to(device)
 
-    ssl_checkpoint_path = os.path.join(
-        PROJECT_ROOT, clean_path(config['ssl_training']['checkpoint_dir']), "best_model.pth"
-    )
+    ssl_ckpt_dir = resolve_path(config['ssl_training']['checkpoint_dir'], "data/processed/experiments_dr3_pure_ssl_v2")
+    ssl_checkpoint_path = os.path.join(ssl_ckpt_dir, "best_model.pth")
     model.load_ssl_weights(ssl_checkpoint_path, device)
 
     ssl_params, head_params = [], []
@@ -280,26 +322,26 @@ def main():
         else:
             head_params.append(param)
 
-    backbone_lr = float(config['finetuning'].get('backbone_lr', 3e-5))
-    head_lr = float(config['finetuning'].get('learning_rate', 3e-4))
-    num_epochs = int(config['finetuning'].get('epochs', 50))
-    focal_gamma = float(config['finetuning'].get('focal_gamma', 1.25))
+    focal_gamma = float(config['finetuning'].get('focal_gamma', 0.0))
+    smoothing = float(config['finetuning'].get('label_smoothing', 0.0))
+    logit_reg = float(config['finetuning'].get('logit_reg', 0.0))
+    weight_decay = float(config['finetuning'].get('weight_decay', 0.01))
 
     criterion = CalibratedFocalWeightedLoss(
-        class_weights=class_weights, gamma=focal_gamma, smoothing=0.03, logit_reg=0.003
+        class_weights=class_weights, gamma=focal_gamma, smoothing=smoothing, logit_reg=logit_reg
     )
     optimizer = AdamW([
-        {'params': ssl_params, 'lr': backbone_lr, 'weight_decay': 0.01},
-        {'params': head_params, 'lr': head_lr, 'weight_decay': 0.01}
+        {'params': ssl_params, 'lr': backbone_lr, 'weight_decay': weight_decay},
+        {'params': head_params, 'lr': head_lr, 'weight_decay': weight_decay}
     ])
 
     scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-6)
     use_amp = bool(config['finetuning'].get('mixed_precision', True))
     scaler = torch.amp.GradScaler('cuda', enabled=use_amp)
 
-    ema_helper = ModelEMA(model, decay=0.992)
+    ema_helper = ModelEMA(model, decay=0.995)
 
-    base_save_dir = os.path.join(PROJECT_ROOT, clean_path(config['finetuning']['save_dir']))
+    base_save_dir = resolve_path(config['finetuning']['save_dir'], "data/processed/experiments_dr3_v2/finetune_v2_1_final")
     percent_str = str(int(label_percent)) if label_percent.is_integer() else str(label_percent)
     log_dir = os.path.join(base_save_dir, f"dr3_percent_{percent_str}")
     os.makedirs(log_dir, exist_ok=True)
@@ -315,21 +357,21 @@ def main():
     best_composite_score = 0.0
     best_val_macro_f1 = 0.0
     best_val_auroc = 0.0
-    patience = int(config['finetuning'].get('early_stopping_patience', 15))
+    patience = int(config['finetuning'].get('early_stopping_patience', 10))
     epochs_no_improve = 0
     class_names = ["Normal", "NPDR", "PDR"]
 
     for epoch in range(num_epochs):
         if epoch < warmup_freeze_epochs:
             set_backbone_trainable(model, trainable=False)
-        elif epoch == warmup_freeze_epochs:
+        elif epoch == warmup_freeze_epochs and warmup_freeze_epochs > 0:
             set_backbone_trainable(model, trainable=True)
-            print(f"🔓 Epoch {epoch+1}: Unfreezing SSL Backbone with gentle LR ({backbone_lr:.1e})")
+            print(f"🔓 Epoch {epoch+1}: Unfreezing SSL Backbone with LR ({backbone_lr:.1e})")
 
         model.train()
         train_loss = 0.0
         optimizer.zero_grad(set_to_none=True)
-        train_progress_bar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{num_epochs} [Train]", leave=False)
+        train_progress_bar = tqdm(train_loader, desc=f"Epoch {epoch+1:02d}/{num_epochs} [Train]", leave=False)
 
         for step, batch in enumerate(train_progress_bar):
             images = batch['image'].to(device, non_blocking=True)
@@ -345,7 +387,7 @@ def main():
 
             if (step + 1) % grad_accum_steps == 0 or (step + 1) == len(train_loader):
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.5)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -362,15 +404,15 @@ def main():
 
         val_loss_raw, acc_raw, f1_raw, auroc_raw, per_cls_raw, _, _, _ = evaluate_model(
             model, val_loader, criterion, device, use_amp,
-            desc=f"Epoch {epoch+1}/{num_epochs} [Val-RAW]", leave=False
+            desc=f"Epoch {epoch+1:02d}/{num_epochs} [Val-RAW]", leave=False
         )
         val_loss_ema, acc_ema, f1_ema, auroc_ema, per_cls_ema, _, _, _ = evaluate_model(
             ema_helper.ema_model, val_loader, criterion, device, use_amp,
-            desc=f"Epoch {epoch+1}/{num_epochs} [Val-EMA]", leave=False
+            desc=f"Epoch {epoch+1:02d}/{num_epochs} [Val-EMA]", leave=False
         )
 
-        score_raw = 0.72 * f1_raw + 0.28 * auroc_raw
-        score_ema = 0.72 * f1_ema + 0.28 * auroc_ema
+        score_raw = 0.80 * f1_raw + 0.20 * auroc_raw
+        score_ema = 0.80 * f1_ema + 0.20 * auroc_ema
 
         if score_ema >= score_raw:
             avg_val_loss, acc, macro_f1, auroc, per_class_val = val_loss_ema, acc_ema, f1_ema, auroc_ema, per_cls_ema
@@ -402,25 +444,25 @@ def main():
                 f"{per_class_val[0]:.4f},{per_class_val[1]:.4f},{per_class_val[2]:.4f},{int(is_best)}\n"
             )
 
+        gate_vals = torch.tanh(model.multimodal_alpha).detach().cpu().numpy().round(3).tolist()[0]
         print(
             f"Epoch {epoch+1:02d}/{num_epochs} | Train: {avg_train_loss:.4f} | Val: {avg_val_loss:.4f} | "
             f"Val F1: {macro_f1:.4f} (N:{per_class_val[0]:.2f}, NP:{per_class_val[1]:.2f}, P:{per_class_val[2]:.2f}) | "
-            f"Acc: {acc:.4f} | AUROC: {auroc:.4f}{status_msg}"
+            f"Acc: {acc:.4f} | AUROC: {auroc:.4f} | Gate:{gate_vals}{status_msg}"
         )
 
         if epochs_no_improve >= patience:
-            print(f"🛑 Early stopping triggered! No improvement in Composite Score for {patience} epochs.")
+            print(f"🛑 Early stopping triggered at epoch {epoch+1}! No improvement for {patience} epochs.")
             break
 
     print("\n" + "="*60)
-    print("Training Complete. Evaluating BEST V2.1 Model on TEST set...")
+    print("Training Complete. Evaluating BEST V2.1 Model on SAFE TEST set...")
     print("="*60)
 
     if os.path.exists(save_path):
         model.load_state_dict(torch.load(save_path, map_location=device))
-        print(f"Loaded best calibrated checkpoint from {save_path}")
+        print(f"Loaded best checkpoint from {save_path}")
 
-    # Step 1: Standard (argmax) evaluation on Validation to find calibrated decision thresholds
     _, _, val_f1_std, val_auc_std, _, y_true_val, _, y_prob_val = evaluate_model(
         model, val_loader, criterion, device, use_amp,
         desc="Calibrating Thresholds on Val Set", leave=False
@@ -428,7 +470,6 @@ def main():
     best_mult, val_f1_cal = optimize_class_thresholds(y_true_val, y_prob_val)
     print(f"🎯 Post-Hoc Threshold Calibration (Val): Standard F1={val_f1_std:.4f} -> Calibrated F1={val_f1_cal:.4f} | Multipliers={np.round(best_mult, 3).tolist()}")
 
-    # Step 2: Evaluate on Test Set (both Standard Argmax and Threshold-Calibrated)
     avg_test_loss, test_acc_std, test_f1_std, test_auroc, per_class_std, y_true_test, y_pred_std, y_prob_test = evaluate_model(
         model, test_loader, criterion, device, use_amp,
         desc="Evaluating Test Set", leave=True
@@ -436,30 +477,29 @@ def main():
 
     y_pred_cal = np.argmax(y_prob_test * best_mult, axis=1)
     test_acc_cal = accuracy_score(y_true_test, y_pred_cal)
-    test_f1_cal = f1_score(y_true_test, y_pred_cal, average='macro')
+    test_f1_cal = f1_score(y_true_test, y_pred_cal, average='macro', zero_division=0)
     per_class_cal = f1_score(y_true_test, y_pred_cal, average=None, zero_division=0)
 
-    # Use whichever gives better generalization or report both clearly
-    cls_report_std = classification_report(y_true_test, y_pred_std, target_names=class_names, digits=4)
+    cls_report_std = classification_report(y_true_test, y_pred_std, target_names=class_names, digits=4, zero_division=0)
     conf_mat_std = confusion_matrix(y_true_test, y_pred_std)
 
-    cls_report_cal = classification_report(y_true_test, y_pred_cal, target_names=class_names, digits=4)
+    cls_report_cal = classification_report(y_true_test, y_pred_cal, target_names=class_names, digits=4, zero_division=0)
     conf_mat_cal = confusion_matrix(y_true_test, y_pred_cal)
 
     with open(test_summary_csv, "w", encoding="utf-8") as f:
         f.write("model,eval_mode,label_percent,test_loss,test_acc,test_macro_f1,test_auroc,f1_normal,f1_npdr,f1_pdr,best_val_f1,best_val_auroc\n")
         f.write(
-            f"Multimodal_Pure_SSL_V2.1,Standard_Argmax,{label_percent},{avg_test_loss:.4f},{test_acc_std:.4f},{test_f1_std:.4f},{test_auroc:.4f},"
+            f"Multimodal_SSL_V2.1_Final,Standard_Argmax,{label_percent},{avg_test_loss:.4f},{test_acc_std:.4f},{test_f1_std:.4f},{test_auroc:.4f},"
             f"{per_class_std[0]:.4f},{per_class_std[1]:.4f},{per_class_std[2]:.4f},{best_val_macro_f1:.4f},{best_val_auroc:.4f}\n"
         )
         f.write(
-            f"Multimodal_Pure_SSL_V2.1,Calibrated_Threshold,{label_percent},{avg_test_loss:.4f},{test_acc_cal:.4f},{test_f1_cal:.4f},{test_auroc:.4f},"
+            f"Multimodal_SSL_V2.1_Final,Calibrated_Threshold,{label_percent},{avg_test_loss:.4f},{test_acc_cal:.4f},{test_f1_cal:.4f},{test_auroc:.4f},"
             f"{per_class_cal[0]:.4f},{per_class_cal[1]:.4f},{per_class_cal[2]:.4f},{val_f1_cal:.4f},{best_val_auroc:.4f}\n"
         )
 
     report_text = (
         f"============================================================\n"
-        f"PURE MULTIMODAL SSL V2.1 (CROSS-ATTENTION) TEST RESULTS ({label_percent}% LABELS)\n"
+        f"FINAL MULTIMODAL SSL V2.1 - SAFE PATIENT SPLIT ({label_percent}% LABELS)\n"
         f"============================================================\n"
         f"Best Validation Macro-F1 (Standard)   : {best_val_macro_f1:.4f}\n"
         f"Best Validation Macro-F1 (Calibrated) : {val_f1_cal:.4f}\n"
@@ -483,7 +523,7 @@ def main():
     print(report_text)
     with open(test_report_txt, "w", encoding="utf-8") as f:
         f.write(report_text)
-    print(f"📁 All fine-tuning V2.1 logs and models saved to: {log_dir}")
+    print(f"📁 All logs and models saved to: {log_dir}")
 
 
 if __name__ == "__main__":
