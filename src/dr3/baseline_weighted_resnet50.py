@@ -1,6 +1,5 @@
 import os
 import sys
-import yaml
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Subset
@@ -27,16 +26,6 @@ sys.path.append(SRC_DIR)
 
 from dataset import BRSETMultimodalDataset
 
-
-def load_config():
-    for fname in ["config_dr3.yaml", "config_dr3_v2.yaml", "config_dr3_v2_1.yaml"]:
-        fpath = os.path.join(CURRENT_DIR, fname)
-        if os.path.exists(fpath):
-            with open(fpath, "r", encoding="utf-8") as f:
-                return yaml.safe_load(f)
-    raise FileNotFoundError("Could not find any config_dr3*.yaml file in current directory.")
-
-
 def clean_path(p):
     p = str(p)
     if os.path.isabs(p) and os.path.exists(p):
@@ -45,41 +34,35 @@ def clean_path(p):
         p = p.replace("../", "")
     return p.strip("/")
 
-
-def resolve_project_path(raw_path, fallback_rel):
+def resolve_project_path(raw_path):
     cleaned = clean_path(raw_path)
     candidate = cleaned if os.path.isabs(cleaned) else os.path.join(PROJECT_ROOT, cleaned)
-    if os.path.exists(candidate):
-        return candidate
-    return os.path.join(PROJECT_ROOT, fallback_rel)
-
+    return candidate
 
 def get_patient_level_splits(csv_path, val_ratio=0.1, test_ratio=0.1, random_state=42):
-    """تقسیم‌بندی ۱۰۰٪ ایزوله در سطح بیمار برای جلوگیری از نشت داده"""
     df = pd.read_csv(csv_path)
     
+    if "split" in df.columns:
+        print(f"✅ Loaded pre-computed 'split' column from: {os.path.basename(csv_path)}")
+        train_idx = df[df["split"] == "train"].index.values
+        val_idx = df[df["split"] == "val"].index.values
+        test_idx = df[df["split"] == "test"].index.values
+        return train_idx, val_idx, test_idx
+        
+    print("⚙️ 'split' column not found; computing deterministic Patient-Level Split on the fly...")
     if 'patient_id' not in df.columns:
         raise ValueError("Column 'patient_id' not found in CSV. Leakage protection failed!")
         
-    if 'diabetic_retinopathy' in df.columns:
-        label_col = 'diabetic_retinopathy'
-    elif 'DR_ICDR' in df.columns:
-        label_col = 'DR_ICDR'
-    else:
-        label_col = df.columns[-1]
-
+    label_col = 'DR_ICDR' if 'DR_ICDR' in df.columns else ('diabetic_retinopathy' if 'diabetic_retinopathy' in df.columns else df.columns[-1])
     patient_df = df.groupby('patient_id')[label_col].first().reset_index()
-    patients = patient_df['patient_id'].values
-    patient_labels = patient_df[label_col].values
-
+    
     train_patients, temp_patients, _, temp_labels = train_test_split(
-        patients, patient_labels, test_size=(val_ratio + test_ratio), 
-        random_state=random_state, stratify=patient_labels
+        patient_df['patient_id'].values, patient_df[label_col].values, 
+        test_size=(val_ratio + test_ratio), random_state=random_state, stratify=patient_df[label_col].values
     )
     
-    relative_test_ratio = test_ratio / (val_ratio + test_ratio)
     val_patients, test_patients = train_test_split(
-        temp_patients, test_size=relative_test_ratio, 
+        temp_patients, test_size=0.5, 
         random_state=random_state, stratify=temp_labels
     )
 
@@ -92,43 +75,40 @@ def get_patient_level_splits(csv_path, val_ratio=0.1, test_ratio=0.1, random_sta
 
 def main():
     torch.backends.cudnn.benchmark = True
-    config = load_config()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
 
-    baseline_cfg = config.get("baseline", {})
-    img_size = int(config['dataset'].get('finetune_image_size', 448))
-    batch_size = int(baseline_cfg.get("batch_size", 16))
-    grad_accum_steps = int(baseline_cfg.get("grad_accum_steps", 2))
-    num_epochs = int(baseline_cfg.get("epochs", 40))
-    patience = int(baseline_cfg.get("early_stopping_patience", 10))
-    lr = float(baseline_cfg.get("learning_rate", 1e-4))
-    weight_decay = float(baseline_cfg.get("weight_decay", 1e-2))
-    num_workers = int(baseline_cfg.get("num_workers", 4))
+    # ==========================================
+    # ⚙️ HARDCODED HYPERPARAMETERS (100% DATASET)
+    # ==========================================
+    num_epochs = 50               # تعداد کل اپوک‌ها
+    img_size = 224                # سایز تصویر ورودی
+    batch_size = 16               # سایز بچ
+    grad_accum_steps = 2          # انباشت گرادیان
+    patience = 10                 # توقف زودهنگام
+    lr = 1e-4                     # نرخ یادگیری
+    weight_decay = 1e-2           # کاهش وزن
+    num_workers = 4               # تعداد ورکرها
+    weight_power = 0.75           # توان محاسبه وزن کلاس‌ها
+    # ==========================================
 
     print(f"🚀 Starting WEIGHTED Vanilla ResNet-50 Baseline (Image-Only) on {device}")
-    print(f"⚡ Anti-Leakage Mode: PATIENT-LEVEL SPLIT ACTIVE!")
+    print(f"⚡ Anti-Leakage Mode: PATIENT-LEVEL SPLIT ACTIVE! (100% Dataset)")
     print(f"⚡ Params | Image Size: {img_size}x{img_size} | Batch: {batch_size} (Accum: {grad_accum_steps})")
 
-    csv_path = resolve_project_path(
-        config["dataset"].get("csv_path", ""),
-        "data/raw/labels_brset.csv",
-    )
-    img_dir = resolve_project_path(
-        config["dataset"].get("img_dir", ""),
-        "data/raw/fundus_photos/",
-    )
+    csv_path = resolve_project_path("data/raw/labels_brset_patient_split.csv")
+    img_dir = resolve_project_path("data/raw/images/")
 
-    # مسیر ذخیره‌سازی مجزا برای مدل وزن‌دارِ امن
-    save_dir = os.path.join(
-        PROJECT_ROOT,
-        clean_path(baseline_cfg.get("save_dir", "data/processed/experiments_dr3_v2/baseline_weighted_resnet50_safe")),
-    )
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"CRITICAL ERROR: Cannot find master split file at {csv_path}!")
+
+    save_dir = resolve_project_path("data/processed/experiments_dr3_v3/baseline_resnet50_full")
     os.makedirs(save_dir, exist_ok=True)
-    save_path = os.path.join(save_dir, "best_weighted_baseline_safe.pth")
-    history_csv = os.path.join(save_dir, "weighted_history.csv")
-    test_summary_csv = os.path.join(save_dir, "weighted_test_summary.csv")
-    test_report_txt = os.path.join(save_dir, "weighted_test_report.txt")
+    
+    save_path = os.path.join(save_dir, "best_weighted_baseline_safe_224.pth")
+    history_csv = os.path.join(save_dir, "weighted_history_224.csv")
+    test_summary_csv = os.path.join(save_dir, "weighted_test_summary_224.csv")
+    test_report_txt = os.path.join(save_dir, "weighted_test_report_224.txt")
 
     train_transform = transforms.Compose([
         transforms.Resize((img_size, img_size)),
@@ -143,9 +123,8 @@ def main():
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ])
 
-    # تولید Split های امن بر اساس شناسه بیمار
     train_idx, val_idx, test_idx = get_patient_level_splits(csv_path, val_ratio=0.1, test_ratio=0.1, random_state=42)
-
+    
     train_ds = Subset(
         BRSETMultimodalDataset(csv_file=csv_path, img_dir=img_dir, transform=train_transform, task_type="dr_3class", is_train=True),
         train_idx,
@@ -159,16 +138,17 @@ def main():
         test_idx,
     )
 
-    # خواندن لیبل‌ها برای محاسبه آمار و وزن‌ها
     temp_ds = BRSETMultimodalDataset(csv_file=csv_path, img_dir=img_dir, transform=val_test_transform, task_type="dr_3class", is_train=False)
     all_labels = temp_ds.labels
     class_counts = np.bincount(all_labels[train_idx])
     
-    # ⚖️ محاسبه وزن‌های کلاسی برای جبران نامتوازن بودن
-    class_weights = torch.tensor(len(train_idx) / (3.0 * class_counts), dtype=torch.float32).to(device)
+    # اعمال Tempered Weights مطابق مدل اصلی
+    raw_weights = len(train_idx) / (3.0 * np.maximum(class_counts, 1))
+    smoothed_weights = np.power(raw_weights, weight_power)
+    class_weights = torch.tensor(smoothed_weights, dtype=torch.float32).to(device)
     
     print(f"📊 Safe Patient-Level Split: {len(train_idx)} Train | {len(val_idx)} Val | {len(test_idx)} Test")
-    print(f"📋 Class Counts: {class_counts.tolist()} | Class Weights: {[round(w, 3) for w in class_weights.tolist()]}")
+    print(f"📋 Class Counts: {class_counts.tolist()} | Tempered Weights (p={weight_power}): {[round(w, 3) for w in class_weights.tolist()]}")
 
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
@@ -187,7 +167,6 @@ def main():
     model.fc = nn.Linear(model.fc.in_features, 3)
     model = model.to(device)
 
-    # 🔥 اعمال وزن‌ها به تابع خطا
     criterion = nn.CrossEntropyLoss(weight=class_weights)
     optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-6)
@@ -326,7 +305,7 @@ def main():
 
     report_text = (
         f"============================================================\n"
-        f"WEIGHTED RESNET-50 (IMAGENET) - SAFE PATIENT SPLIT\n"
+        f"WEIGHTED RESNET-50 (IMAGENET) - SAFE PATIENT SPLIT (100%)\n"
         f"============================================================\n"
         f"Best Validation Macro-F1 : {best_val_f1:.4f}\n"
         f"Best Validation AUROC    : {best_val_auroc:.4f}\n"
@@ -346,7 +325,6 @@ def main():
     with open(test_report_txt, "w", encoding="utf-8") as f:
         f.write(report_text)
     print(f"📁 All WEIGHTED baseline logs and models saved to: {save_dir}")
-
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,64 @@
+# ==========================================
+# Multimodal SSL V3 Configuration (No Flair, Safe Patient-Level Split)
+# ==========================================
+
+dataset:
+  csv_path: "../../data/raw/labels_brset_patient_split.csv"
+  img_dir: "../../data/raw/images/"
+  image_size: 224
+  ssl_image_size: 224
+  finetune_image_size: 224
+  num_tabular_features: 8
+
+model:
+  embed_dim: 256
+  temperature: 0.07
+  vision_weights: ""
+
+fusion:
+  fusion_type: "cross_attention"
+  dropout_rate: 0.25
+  hidden_dim: 384
+  modality_dropout_p: 0.15
+  freeze_ssl_backbone: False
+
+ssl_training:
+  batch_size: 16
+  grad_accum_steps: 8
+  queue_size: 2048
+  moco_momentum: 0.996
+  vicreg_weight: 0.15
+  fn_sim_threshold: 0.99
+  warmup_queue_epochs: 2
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  epochs: 120
+  early_stopping_patience: 20
+  save_every_n_epochs: 5
+  num_workers: 4
+  resume_from_checkpoint: True
+  checkpoint_dir: "../../data/processed/experiments_dr3_pure_ssl_v3/"
+
+finetuning:
+  batch_size: 16
+  grad_accum_steps: 2
+  backbone_lr: 0.0001
+  learning_rate: 0.0002
+  warmup_freeze_epochs: 0
+  class_weight_power: 0.75
+  focal_gamma: 0.0
+  label_smoothing: 0.0
+  logit_reg: 0.0
+  weight_decay: 0.01
+  epochs: 50
+  early_stopping_patience: 10
+  label_percent: 75
+  num_workers: 4
+  mixed_precision: True
+  save_dir: "../../data/processed/experiments_dr3_v3/finetune_v3_final/"
+
+task:
+  name: "dr_3class"
+  num_classes: 3
+  classes: ["Normal", "NPDR", "PDR"]
+  criterion: "CalibratedFocalWeightedLoss"
