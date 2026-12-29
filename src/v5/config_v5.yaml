@@ -1,0 +1,84 @@
+# ============================================================
+# BRSET Multimodal SSL V5 — Turbo Cached & Matched Pipeline
+# ============================================================
+
+dataset:
+  csv_path: "data/raw/labels_brset_patient_split_v5.csv"
+  img_dir: "data/raw/images"
+  image_cache_npy: "data/processed/brset_224_uint8.npy"
+  image_size: 224
+  ssl_image_size: 224
+  finetune_image_size: 224
+  tabular_cols:
+    - "patient_age"
+    - "patient_sex"
+    - "diabetes"
+    - "diabetes_time_y"
+    - "insuline"
+    - "hypertension"
+    - "diabetes_type1"
+  num_tabular_features: 7
+
+model:
+  embed_dim: 256
+  temperature: 0.07
+  token_dim: 64
+  tab_num_layers: 2
+  tab_nhead: 4
+
+fusion:
+  fusion_type: "cross_attention"
+  dropout_rate: 0.25
+  visual_head_dropout: 0.10
+  hidden_dim: 384
+  gate_init: 0.20
+  modality_dropout_p: 0.20
+  freeze_ssl_backbone: false
+
+ssl_training:
+  seed: 42
+  batch_size: 32
+  eval_batch_size: 64
+  grad_accum_steps: 4
+  img_queue_size: 2048
+  obs_queue_size: 1024
+  moco_momentum: 0.996
+  intra_img_weight: 0.65
+  cross_modal_weight: 0.35
+  vicreg_weight: 0.15
+  fn_sim_threshold: 0.95
+  freeze_backbone_epochs: 3
+  warmup_queue_epochs: 3
+  backbone_lr: 0.00003
+  head_lr: 0.00025
+  weight_decay: 0.0001
+  grad_clip_norm: 2.0
+  epochs: 120
+  early_stopping_patience: 20
+  save_every_n_epochs: 5
+  num_workers: 4
+  resume_from_checkpoint: true
+  checkpoint_dir: "data/processed/experiments_dr3_v5/ssl_pretrain"
+
+finetuning:
+  batch_size: 32
+  eval_batch_size: 64
+  grad_accum_steps: 1
+  backbone_lr: 0.0001
+  learning_rate: 0.0002
+  gate_lr: 0.001
+  class_weight_power: 0.75
+  weight_decay: 0.01
+  grad_clip_norm: 2.0
+  ema_decay: 0.995
+  epochs: 50
+  early_stopping_patience: 5
+  min_samples_per_class: 20
+  num_workers: 4
+  mixed_precision: true
+  save_dir: "data/processed/experiments_dr3_v5/experiments"
+
+task:
+  name: "dr_3class"
+  num_classes: 3
+  classes: ["Normal", "NPDR", "PDR"]

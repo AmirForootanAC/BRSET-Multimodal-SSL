@@ -1,31 +1,61 @@
-# Data and Weights (Heavy Files)
+# =============================================================================
+# BRSET-Multimodal-SSL — Git Ignore Policy (PhysioNet DUA & Clean V5 Release)
+# =============================================================================
+
+# 1. Raw Dataset, Derived Caches & Heavy Model Artifacts (DO NOT COMMIT)
 data/raw/
 data/processed/
 data/weights/
+*.npy
+*.npz
 *.pth
 *.pt
+*.ckpt
 *.h5
 *.zip
+*.tar
+*.gz
+
+# 2. Legacy Development Code (Kept Locally on Disk, Excluded from Public Git)
+_archive_legacy/
+src/dr3/
+src/v4/
+src/models/
+src/utils/
+src/dataset.py
+notebooks/
+
+# 3. Default Media & Raw Data Safeguards (Allow Only Curated results/ & assets/)
 *.csv
 *.jpg
 *.jpeg
 *.png
+*.pdf
+*.svg
+!results/
+!results/**/*.csv
+!results/**/*.md
+!assets/
+!assets/*.png
 
-# Python Environments
+# 4. Python Virtual Environments & Caches
 venv/
 .venv/
 env/
-
-# Python Cache
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
 
-# Kaggle and Secrets
+# 5. Credentials & Secrets
 kaggle.json
 physionet_cookies.txt
+.env
 
-# IDEs and OS Files
+# 6. IDE, OS & WSL2/Windows Artifacts
 .vscode/
 .idea/
 .DS_Store
+Thumbs.db
 .ipynb_checkpoints/
+*:Zone.Identifier

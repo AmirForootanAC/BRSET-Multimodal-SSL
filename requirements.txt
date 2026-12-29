@@ -1,11 +1,17 @@
---extra-index-url https://download.pytorch.org/whl/cu121
-torch
-torchvision
-torchaudio
-pandas
-numpy
-scikit-learn
-Pillow
-albumentations
-tqdm
-pyyaml
+# Core deep learning stack (audited on Python 3.12.3, CUDA 12.8, RTX 3050 4 GB VRAM)
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch>=2.1.0
+torchvision>=0.16.0
+
+# Scientific computing, data processing & evaluation
+numpy>=1.26.0
+pandas>=2.1.0
+scikit-learn>=1.4.0
+scipy>=1.11.0
+PyYAML>=6.0
+Pillow>=10.0.0
+tqdm>=4.66.0
+
+# Visualization & multimodal explainability (XAI)
+matplotlib>=3.8.0
+shap>=0.45.0

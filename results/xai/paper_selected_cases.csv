@@ -1,0 +1,5 @@
+tag,test_pos,image_id,patient_id,camera,true_class,vis_only_pred,multimodal_pred,confidence
+Case 1 (Normal),543,img05973,3142,Canon CR,Normal,Normal,Normal,0.9998
+Case 2 (NPDR),700,img07562,3974,Canon CR,NPDR,NPDR,NPDR,0.9964
+Case 3 (PDR),1560,img15511,8133,Canon CR,PDR,PDR,PDR,1.0
+Case 4 (MM-Rescued),1331,img13418,7062,Canon CR,NPDR,Normal,NPDR,0.7811
